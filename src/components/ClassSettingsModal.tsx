@@ -16,6 +16,8 @@ import {
   Clock,
   Pencil,
   Save,
+  Search,
+  X,
 } from 'lucide-react';
 import {
   ClassData,
@@ -124,9 +126,11 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
   const [editingPresetId, setEditingPresetId] = useState<string | null>(null);
   const [presetNote, setPresetNote] = useState('');
   const [draftAssignments, setDraftAssignments] = useState<PreAssignmentItem[]>([]);
-  const [preStudentId, setPreStudentId] = useState('');
-  const [preRow, setPreRow] = useState(0);
-  const [preCol, setPreCol] = useState(0);
+  const [selectedPreStudentId, setSelectedPreStudentId] = useState<string | null>(null);
+  const [preStudentSearch, setPreStudentSearch] = useState('');
+  const [preStudentFilter, setPreStudentFilter] = useState<'all' | 'unassigned'>('all');
+  const [preAssignPerspective, setPreAssignPerspective] = useState<'student' | 'teacher'>('student');
+  const [dragOverPreCell, setDragOverPreCell] = useState<{ r: number; c: number } | null>(null);
   const [preAssignMessage, setPreAssignMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -150,9 +154,10 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
       setEditingPresetId(null);
       setPresetNote('');
       setDraftAssignments([]);
-      setPreStudentId('');
-      setPreRow(0);
-      setPreCol(0);
+      setSelectedPreStudentId(null);
+      setPreStudentSearch('');
+      setPreStudentFilter('all');
+      setDragOverPreCell(null);
       setPreAssignMessage(null);
 
       if (!canManagePreAssignments && activeTab === 'pre_assign') {
@@ -311,35 +316,81 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
     });
   };
 
-  const handleAddDraftPreAssignment = () => {
-    if (!canManagePreAssignments || !preStudentId) return;
-    if (preRow < 0 || preRow >= rows || preCol < 0 || preCol >= cols) {
+  const assignStudentToPreCell = (studentId: string, targetRow: number, targetCol: number) => {
+    if (!canManagePreAssignments || !studentId) return;
+    if (targetRow < 0 || targetRow >= rows || targetCol < 0 || targetCol >= cols) {
       setPreAssignMessage('指定座標超出目前教室行列範圍。');
       return;
     }
-    const existingCell = classData.seats[preRow]?.[preCol];
+    const existingCell = classData.seats[targetRow]?.[targetCol];
     if (existingCell && (existingCell.isAisle || existingCell.isEmpty)) {
-      setPreAssignMessage(`第 ${preRow + 1} 排第 ${preCol + 1} 欄目前為走道或空位，請選擇一般座位。`);
+      setPreAssignMessage(`第 ${targetRow + 1} 排第 ${targetCol + 1} 欄目前為走道或空位，無法指定入座。`);
       return;
     }
     setPreAssignMessage(null);
     setDraftAssignments((prev) => {
-      const filtered = prev.filter(
-        (item) => item.studentId !== preStudentId && !(item.row === preRow && item.col === preCol)
+      const sourceItem = prev.find((item) => item.studentId === studentId);
+      const occupantItem = prev.find((item) => item.row === targetRow && item.col === targetCol);
+      if (occupantItem && occupantItem.studentId === studentId) {
+        return prev;
+      }
+      const next = prev.filter(
+        (item) => item.studentId !== studentId && !(item.row === targetRow && item.col === targetCol)
       );
-      return [...filtered, { studentId: preStudentId, row: preRow, col: preCol }];
+      next.push({ studentId, row: targetRow, col: targetCol });
+      if (sourceItem && occupantItem) {
+        next.push({
+          studentId: occupantItem.studentId,
+          row: sourceItem.row,
+          col: sourceItem.col,
+        });
+      }
+      return next;
     });
-    setPreStudentId('');
+  };
+
+  const handleVisualCellClick = (r: number, c: number) => {
+    const existingCell = classData.seats[r]?.[c];
+    if (existingCell && (existingCell.isAisle || existingCell.isEmpty)) {
+      return;
+    }
+    const occupant = draftAssignments.find((item) => item.row === r && item.col === c);
+
+    if (selectedPreStudentId) {
+      if (occupant && occupant.studentId === selectedPreStudentId) {
+        setSelectedPreStudentId(null);
+        return;
+      }
+      assignStudentToPreCell(selectedPreStudentId, r, c);
+      setSelectedPreStudentId(null);
+      return;
+    }
+
+    if (occupant) {
+      setSelectedPreStudentId(occupant.studentId);
+    }
+  };
+
+  const handleVisualCellDrop = (r: number, c: number, e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOverPreCell(null);
+    const draggedStudentId = e.dataTransfer.getData('text/plain');
+    if (!draggedStudentId) return;
+    assignStudentToPreCell(draggedStudentId, r, c);
+    setSelectedPreStudentId(null);
   };
 
   const handleRemoveDraftPreAssignment = (studentId: string) => {
     setDraftAssignments((prev) => prev.filter((item) => item.studentId !== studentId));
+    if (selectedPreStudentId === studentId) {
+      setSelectedPreStudentId(null);
+    }
   };
 
   const handleSavePreAssignmentPreset = () => {
     if (!canManagePreAssignments) return;
     if (draftAssignments.length === 0) {
-      setPreAssignMessage('請至少加入一筆學生預先排位後再儲存紀錄。');
+      setPreAssignMessage('請先在座位圖上至少指定一位學生的位置後再儲存紀錄。');
       return;
     }
     setPreAssignMessage(null);
@@ -375,13 +426,14 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
     }
     setPresetNote('');
     setDraftAssignments([]);
-    setPreStudentId('');
+    setSelectedPreStudentId(null);
   };
 
   const handleEditPreAssignmentPreset = (preset: PreAssignmentPreset) => {
     setEditingPresetId(preset.id);
     setPresetNote(preset.note || '');
     setDraftAssignments(preset.assignments.map((item) => ({ ...item })));
+    setSelectedPreStudentId(null);
     setPreAssignMessage(null);
   };
 
@@ -389,6 +441,7 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
     setEditingPresetId(null);
     setPresetNote('');
     setDraftAssignments([]);
+    setSelectedPreStudentId(null);
     setPreAssignMessage(null);
   };
 
@@ -500,12 +553,45 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
     (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
   );
 
+  const draftByCoord = new Map<string, PreAssignmentItem>();
+  const draftByStudentId = new Map<string, PreAssignmentItem>();
+  draftAssignments.forEach((item) => {
+    draftByCoord.set(`${item.row}_${item.col}`, item);
+    draftByStudentId.set(item.studentId, item);
+  });
+
+  const filteredPreStudents = sortedStudents.filter((s) => {
+    if (preStudentFilter === 'unassigned' && draftByStudentId.has(s.id)) {
+      return false;
+    }
+    const q = preStudentSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      s.name.toLowerCase().includes(q) ||
+      String(s.seatNumber).includes(q) ||
+      String(s.seatNumber).padStart(2, '0').includes(q)
+    );
+  });
+
+  const preAssignRowIndices =
+    preAssignPerspective === 'student'
+      ? Array.from({ length: rows }, (_, i) => i)
+      : Array.from({ length: rows }, (_, i) => rows - 1 - i);
+  const preAssignColIndices =
+    preAssignPerspective === 'student'
+      ? Array.from({ length: cols }, (_, i) => cols - 1 - i)
+      : Array.from({ length: cols }, (_, i) => i);
+
+  const selectedPreStudent = selectedPreStudentId
+    ? classData.students.find((s) => s.id === selectedPreStudentId) || null
+    : null;
+
   return (
     <ClassicDialog
       isOpen={isOpen}
       onClose={onClose}
       title="班級基本設定"
-      maxWidth="max-w-2xl"
+      maxWidth={activeTab === 'pre_assign' ? 'max-w-5xl' : 'max-w-2xl'}
       tabs={tabs}
       activeTab={activeTab}
       onTabChange={setActiveTab}
@@ -1159,96 +1245,73 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
 
       {activeTab === 'pre_assign' && canManagePreAssignments && (
         <div className="space-y-4 text-xs text-slate-800">
-          <div className="px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 leading-relaxed">
-            教師專屬設定：可預先指定學生座位並儲存多筆紀錄（僅存於本機班級資料檔）。於抽籤模式按下 <span className="font-mono font-semibold text-slate-800">F8</span> 即可選擇套用紀錄；若與排位排除規則衝突，一律以排除規則為第一優先。
+          <div className="px-3.5 py-2.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600 leading-relaxed flex items-center justify-between gap-3 flex-wrap">
+            <span>
+              點擊左側學生再點選右側座位，或直接將學生拖曳至目標座位格即可配置；於抽籤模式按 <span className="font-mono font-semibold text-slate-800">F8</span> 選取紀錄套用（排除規則維持第一優先）。
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setPreAssignPerspective((prev) => (prev === 'student' ? 'teacher' : 'student'))
+              }
+              className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold text-[11px] flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+            >
+              <ArrowUpDown className="w-3.5 h-3.5 text-blue-600" />
+              <span>{preAssignPerspective === 'student' ? '學生視角（講台在上）' : '導師視角（講台在下）'}</span>
+            </button>
           </div>
 
-          <div className="border border-slate-200 rounded-xl p-4 bg-white space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+          <div className="border border-slate-200 rounded-xl p-4 bg-white space-y-3.5">
+            <div className="flex items-center justify-between gap-3 flex-wrap pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2 min-w-0">
                 <BookmarkCheck className="w-4 h-4 text-blue-600 shrink-0" />
-                <span>{editingPresetId ? '編輯預先排位紀錄' : '建立新的預先排位紀錄'}</span>
-              </div>
-              <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                本次已指定 {draftAssignments.length} 位
-              </span>
-            </div>
-
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                紀錄備註（選填）
-              </label>
-              <input
-                type="text"
-                value={presetNote}
-                onChange={(e) => setPresetNote(e.target.value)}
-                placeholder="例如：第一次段考座位調整"
-                className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-900 outline-none focus:ring-1 focus:ring-blue-500"
-              />
-            </div>
-
-            <div className="grid grid-cols-12 gap-2 items-end">
-              <div className="col-span-5">
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  選擇學生
-                </label>
-                <select
-                  value={preStudentId}
-                  onChange={(e) => setPreStudentId(e.target.value)}
-                  className="w-full bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-xs outline-none focus:ring-1 focus:ring-blue-500 cursor-pointer"
-                >
-                  <option value="">-- 選擇學生 --</option>
-                  {sortedStudents.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      #{String(s.seatNumber).padStart(2, '0')} {s.name}
-                    </option>
-                  ))}
-                </select>
+                <span className="text-xs font-bold text-slate-900 whitespace-nowrap">
+                  {editingPresetId ? '編輯預先排位紀錄' : '可視化預先排位配置'}
+                </span>
+                <span className="text-slate-300">·</span>
+                <span className="text-[11px] font-mono tabular-nums text-blue-700 font-semibold whitespace-nowrap">
+                  已指定 {draftAssignments.length} / {sortedStudents.length} 位
+                </span>
               </div>
 
-              <div className="col-span-2">
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  橫排
-                </label>
-                <select
-                  value={preRow}
-                  onChange={(e) => setPreRow(Number(e.target.value))}
-                  className="w-full bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-xs font-mono tabular-nums outline-none focus:ring-1 focus:ring-blue-500 cursor-pointer"
-                >
-                  {Array.from({ length: rows }, (_, idx) => (
-                    <option key={idx} value={idx}>
-                      第 {idx + 1} 排
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="col-span-2">
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                  直欄
-                </label>
-                <select
-                  value={preCol}
-                  onChange={(e) => setPreCol(Number(e.target.value))}
-                  className="w-full bg-white border border-slate-300 rounded-lg px-2 py-1.5 text-xs font-mono tabular-nums outline-none focus:ring-1 focus:ring-blue-500 cursor-pointer"
-                >
-                  {Array.from({ length: cols }, (_, idx) => (
-                    <option key={idx} value={idx}>
-                      第 {idx + 1} 欄
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="col-span-3">
+              <div className="flex items-center gap-2 flex-wrap">
+                <input
+                  type="text"
+                  value={presetNote}
+                  onChange={(e) => setPresetNote(e.target.value)}
+                  placeholder="備註（選填，如：期中考調整）"
+                  className="w-52 bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:ring-1 focus:ring-blue-500"
+                />
+                {draftAssignments.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDraftAssignments([]);
+                      setSelectedPreStudentId(null);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-rose-50 hover:border-rose-200 hover:text-rose-600 text-slate-600 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>清空盤面</span>
+                  </button>
+                )}
+                {editingPresetId && (
+                  <button
+                    type="button"
+                    onClick={handleCancelEditPreset}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    取消編輯
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={handleAddDraftPreAssignment}
-                  disabled={!preStudentId}
-                  className="w-full px-2.5 py-1.5 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 disabled:opacity-40 rounded-lg flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+                  onClick={handleSavePreAssignmentPreset}
+                  disabled={draftAssignments.length === 0}
+                  className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
                 >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>加入位置</span>
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{editingPresetId ? '更新此筆紀錄' : '儲存為新紀錄'}</span>
                 </button>
               </div>
             </div>
@@ -1259,59 +1322,292 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
               </div>
             )}
 
-            {draftAssignments.length > 0 && (
-              <div className="space-y-1.5 max-h-36 overflow-y-auto pt-2 border-t border-slate-100">
-                {draftAssignments.map((item) => {
-                  const st = classData.students.find((s) => s.id === item.studentId);
-                  return (
-                    <div
-                      key={item.studentId}
-                      className="flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs"
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+              <div className="lg:col-span-4 border border-slate-200 rounded-xl bg-slate-50/70 p-3 flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">學生名單</span>
+                  <div className="flex items-center gap-1 p-0.5 bg-slate-200/70 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => setPreStudentFilter('all')}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer transition-colors ${
+                        preStudentFilter === 'all'
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
                     >
-                      <span className="truncate text-slate-800">
-                        <strong className="font-mono tabular-nums text-slate-500 mr-1.5">
-                          #{st ? String(st.seatNumber).padStart(2, '0') : '--'}
-                        </strong>
-                        <strong>{st ? st.name : item.studentId}</strong>
-                      </span>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="font-mono tabular-nums text-blue-700 font-semibold">
-                          第 {item.row + 1} 排 · 第 {item.col + 1} 欄
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveDraftPreAssignment(item.studentId)}
-                          className="text-slate-400 hover:text-rose-600 p-1 rounded hover:bg-rose-50 cursor-pointer transition-colors"
-                          title="移除指定"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+                      全部
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreStudentFilter('unassigned')}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer transition-colors ${
+                        preStudentFilter === 'unassigned'
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      未指定
+                    </button>
+                  </div>
+                </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-              {editingPresetId && (
-                <button
-                  type="button"
-                  onClick={handleCancelEditPreset}
-                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap"
-                >
-                  取消編輯
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={handleSavePreAssignmentPreset}
-                disabled={draftAssignments.length === 0}
-                className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>{editingPresetId ? '更新此筆紀錄' : '儲存為新紀錄'}</span>
-              </button>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={preStudentSearch}
+                    onChange={(e) => setPreStudentSearch(e.target.value)}
+                    placeholder="搜尋座號或姓名..."
+                    className="w-full pl-8 pr-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 outline-none focus:ring-1 focus:ring-blue-500"
+                  />
+                </div>
+
+                {selectedPreStudent && (
+                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-blue-50 border border-blue-300 text-[11px] text-blue-900">
+                    <span className="truncate font-semibold">
+                      待放置：#{String(selectedPreStudent.seatNumber).padStart(2, '0')} {selectedPreStudent.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPreStudentId(null)}
+                      className="text-blue-600 hover:text-blue-900 cursor-pointer shrink-0 font-semibold"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+
+                <div className="space-y-1 max-h-72 overflow-y-auto pr-0.5">
+                  {filteredPreStudents.length === 0 ? (
+                    <div className="text-center py-6 text-[11px] text-slate-400">
+                      {sortedStudents.length === 0 ? '尚無學生資料' : '查無符合條件的學生'}
+                    </div>
+                  ) : (
+                    filteredPreStudents.map((s) => {
+                      const assigned = draftByStudentId.get(s.id);
+                      const isSelected = selectedPreStudentId === s.id;
+                      return (
+                        <div
+                          key={s.id}
+                          draggable
+                          onDragStart={(e) => {
+                            e.dataTransfer.setData('text/plain', s.id);
+                            e.dataTransfer.effectAllowed = 'move';
+                          }}
+                          onClick={() =>
+                            setSelectedPreStudentId((prev) => (prev === s.id ? null : s.id))
+                          }
+                          className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors select-none ${
+                            isSelected
+                              ? 'bg-blue-600 border-blue-600 text-white shadow-2xs'
+                              : assigned
+                              ? 'bg-blue-50/70 border-blue-200 text-slate-800 hover:border-blue-400'
+                              : 'bg-white border-slate-200 text-slate-800 hover:border-blue-300 hover:bg-blue-50/30'
+                          }`}
+                        >
+                          <span className="truncate flex items-center gap-1.5">
+                            <span
+                              className={`font-mono tabular-nums font-bold ${
+                                isSelected ? 'text-blue-100' : 'text-slate-400'
+                              }`}
+                            >
+                              #{String(s.seatNumber).padStart(2, '0')}
+                            </span>
+                            <span className="font-semibold truncate">{s.name}</span>
+                          </span>
+                          {assigned && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span
+                                className={`font-mono tabular-nums text-[10px] font-semibold ${
+                                  isSelected ? 'text-blue-100' : 'text-blue-700'
+                                }`}
+                              >
+                                {assigned.row + 1}排{assigned.col + 1}欄
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleRemoveDraftPreAssignment(s.id);
+                                }}
+                                className={`p-0.5 rounded cursor-pointer transition-colors ${
+                                  isSelected
+                                    ? 'text-blue-100 hover:text-white'
+                                    : 'text-slate-400 hover:text-rose-600'
+                                }`}
+                                title="移除座位指定"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              <div className="lg:col-span-8 border border-slate-200 rounded-xl bg-slate-50/60 p-3.5 space-y-2.5">
+                {preAssignPerspective === 'student' && (
+                  <div className="flex justify-center">
+                    <div className="px-6 py-1 rounded-md bg-slate-800 text-white text-[11px] font-semibold tracking-widest">
+                      講台 · 黑板（前方第 1 排）
+                    </div>
+                  </div>
+                )}
+
+                <div className="overflow-x-auto">
+                  <div
+                    className="grid gap-1.5 min-w-0"
+                    style={{
+                      gridTemplateColumns: `44px repeat(${cols}, minmax(0, 1fr))`,
+                    }}
+                  >
+                    <div />
+                    {preAssignColIndices.map((cIdx) => (
+                      <div
+                        key={`col_h_${cIdx}`}
+                        className="text-center text-[10px] font-mono tabular-nums font-semibold text-slate-400 pb-0.5"
+                      >
+                        第 {cIdx + 1} 欄
+                      </div>
+                    ))}
+
+                    {preAssignRowIndices.map((rIdx) => (
+                      <React.Fragment key={`row_g_${rIdx}`}>
+                        <div className="flex items-center justify-center text-[10px] font-mono tabular-nums font-semibold text-slate-500">
+                          第{rIdx + 1}排
+                        </div>
+                        {preAssignColIndices.map((cIdx) => {
+                          const cell = classData.seats[rIdx]?.[cIdx];
+                          const isAisle = Boolean(cell?.isAisle);
+                          const isEmptyCell = Boolean(cell?.isEmpty);
+                          const assignment = draftByCoord.get(`${rIdx}_${cIdx}`);
+                          const assignedStudent = assignment
+                            ? classData.students.find((s) => s.id === assignment.studentId)
+                            : null;
+                          const isDragTarget =
+                            dragOverPreCell?.r === rIdx && dragOverPreCell?.c === cIdx;
+                          const isSelectedOccupant =
+                            Boolean(assignment) &&
+                            selectedPreStudentId === assignment?.studentId;
+
+                          if (isAisle) {
+                            return (
+                              <div
+                                key={`cell_${rIdx}_${cIdx}`}
+                                className="h-14 rounded-lg border border-dashed border-slate-200 bg-slate-100/60 flex items-center justify-center text-[10px] text-slate-300 font-medium select-none"
+                              >
+                                走道
+                              </div>
+                            );
+                          }
+
+                          if (isEmptyCell) {
+                            return (
+                              <div
+                                key={`cell_${rIdx}_${cIdx}`}
+                                className="h-14 rounded-lg border border-dashed border-slate-300 bg-slate-100 flex items-center justify-center text-[10px] text-slate-400 font-medium select-none"
+                              >
+                                空位
+                              </div>
+                            );
+                          }
+
+                          return (
+                            <div
+                              key={`cell_${rIdx}_${cIdx}`}
+                              draggable={Boolean(assignedStudent)}
+                              onDragStart={(e) => {
+                                if (!assignedStudent) return;
+                                e.dataTransfer.setData('text/plain', assignedStudent.id);
+                                e.dataTransfer.effectAllowed = 'move';
+                              }}
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                setDragOverPreCell({ r: rIdx, c: cIdx });
+                              }}
+                              onDragLeave={() => setDragOverPreCell(null)}
+                              onDrop={(e) => handleVisualCellDrop(rIdx, cIdx, e)}
+                              onClick={() => handleVisualCellClick(rIdx, cIdx)}
+                              className={`h-14 rounded-lg border p-1.5 flex flex-col justify-between relative transition-all cursor-pointer select-none ${
+                                isDragTarget
+                                  ? 'border-blue-600 bg-blue-100/80 ring-2 ring-blue-400/50'
+                                  : isSelectedOccupant
+                                  ? 'border-blue-600 bg-blue-600 text-white shadow-sm'
+                                  : assignedStudent
+                                  ? 'border-blue-400 bg-blue-50/90 hover:border-blue-600 text-slate-900'
+                                  : selectedPreStudentId
+                                  ? 'border-blue-300 bg-white hover:bg-blue-50/50 hover:border-blue-500'
+                                  : 'border-slate-200 bg-white hover:border-slate-400'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1 leading-none">
+                                <span
+                                  className={`text-[10px] font-mono tabular-nums ${
+                                    isSelectedOccupant
+                                      ? 'text-blue-100'
+                                      : assignedStudent
+                                      ? 'text-blue-700 font-bold'
+                                      : 'text-slate-400'
+                                  }`}
+                                >
+                                  {assignedStudent
+                                    ? `#${String(assignedStudent.seatNumber).padStart(2, '0')}`
+                                    : `${rIdx + 1}-${cIdx + 1}`}
+                                </span>
+                                {assignedStudent && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleRemoveDraftPreAssignment(assignedStudent.id);
+                                    }}
+                                    className={`p-0.5 rounded cursor-pointer transition-colors ${
+                                      isSelectedOccupant
+                                        ? 'text-blue-100 hover:text-white'
+                                        : 'text-slate-400 hover:text-rose-600 hover:bg-white/80'
+                                    }`}
+                                    title="移除此座位指定"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+
+                              <div className="text-center truncate leading-tight">
+                                {assignedStudent ? (
+                                  <span
+                                    className={`text-xs font-bold ${
+                                      isSelectedOccupant ? 'text-white' : 'text-slate-900'
+                                    }`}
+                                  >
+                                    {assignedStudent.name}
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] text-slate-300">
+                                    {selectedPreStudentId ? '點擊放入' : '隨機空位'}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </React.Fragment>
+                    ))}
+                  </div>
+                </div>
+
+                {preAssignPerspective === 'teacher' && (
+                  <div className="flex justify-center pt-1">
+                    <div className="px-6 py-1 rounded-md bg-slate-800 text-white text-[11px] font-semibold tracking-widest">
+                      講台 · 黑板（前方第 1 排）
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1328,14 +1624,14 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
 
             {sortedPresets.length === 0 ? (
               <div className="text-slate-400 text-center py-4 text-xs border-t border-slate-100">
-                尚未建立任何預先排位紀錄。建立並點擊「儲存為新紀錄」後，記得按下方「確定儲存」寫入本機資料。
+                尚未建立任何預先排位紀錄。在上方座位圖配置並點擊「儲存為新紀錄」後，記得按下方「確定儲存」寫入本機資料。
               </div>
             ) : (
-              <div className="space-y-2 max-h-52 overflow-y-auto pt-2 border-t border-slate-100">
+              <div className="space-y-2 max-h-44 overflow-y-auto pt-2 border-t border-slate-100">
                 {sortedPresets.map((preset) => {
                   const isEditing = editingPresetId === preset.id;
                   const summaryText = preset.assignments
-                    .slice(0, 4)
+                    .slice(0, 5)
                     .map((item) => {
                       const st = classData.students.find((s) => s.id === item.studentId);
                       const label = st
@@ -1344,7 +1640,7 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
                       return `${label} (${item.row + 1}排${item.col + 1}欄)`;
                     })
                     .join(' · ');
-                  const moreCount = Math.max(0, preset.assignments.length - 4);
+                  const moreCount = Math.max(0, preset.assignments.length - 5);
 
                   return (
                     <div
@@ -1384,10 +1680,11 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
                           <button
                             type="button"
                             onClick={() => handleEditPreAssignmentPreset(preset)}
-                            className="p-1.5 rounded text-slate-500 hover:text-blue-700 hover:bg-blue-50 cursor-pointer transition-colors"
-                            title="載入編輯"
+                            className="px-2 py-1 rounded text-[11px] font-semibold text-blue-700 hover:bg-blue-50 border border-transparent hover:border-blue-200 cursor-pointer transition-colors flex items-center gap-1 whitespace-nowrap"
+                            title="載入至上方座位圖檢視與編輯"
                           >
-                            <Pencil className="w-3.5 h-3.5" />
+                            <Pencil className="w-3 h-3" />
+                            <span>載入座位圖</span>
                           </button>
                           <button
                             type="button"
