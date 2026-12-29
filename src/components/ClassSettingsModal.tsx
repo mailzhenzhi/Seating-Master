@@ -489,16 +489,46 @@ export const ClassSettingsModal: React.FC<ClassSettingsModalProps> = ({
       }
     });
 
-    const sanitizedPresets: PreAssignmentPreset[] = canManagePreAssignments
-      ? preAssignmentPresets
-          .map((preset) => ({
-            ...preset,
-            assignments: (preset.assignments || []).filter(
-              (item) => item.row >= 0 && item.row < rows && item.col >= 0 && item.col < cols
-            ),
-          }))
-          .filter((preset) => preset.assignments.length > 0)
-      : classData.preAssignmentPresets || [];
+    const effectivePresets: PreAssignmentPreset[] = (() => {
+      if (!canManagePreAssignments) {
+        return classData.preAssignmentPresets || [];
+      }
+      const next = [...preAssignmentPresets];
+      if (draftAssignments.length > 0) {
+        const cleanedDraft = draftAssignments.filter(
+          (item) => item.row >= 0 && item.row < rows && item.col >= 0 && item.col < cols
+        );
+        if (cleanedDraft.length > 0) {
+          if (editingPresetId) {
+            const idx = next.findIndex((p) => p.id === editingPresetId);
+            if (idx >= 0) {
+              next[idx] = {
+                ...next[idx],
+                note: presetNote.trim() || undefined,
+                assignments: cleanedDraft,
+              };
+            }
+          } else {
+            next.unshift({
+              id: `pre_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              createdAt: new Date().toISOString(),
+              note: presetNote.trim() || undefined,
+              assignments: cleanedDraft,
+            });
+          }
+        }
+      }
+      return next
+        .map((preset) => ({
+          ...preset,
+          assignments: (preset.assignments || []).filter(
+            (item) => item.row >= 0 && item.row < rows && item.col >= 0 && item.col < cols
+          ),
+        }))
+        .filter((preset) => preset.assignments.length > 0);
+    })();
+
+    const sanitizedPresets: PreAssignmentPreset[] = effectivePresets;
 
     const updated: ClassData = {
       ...classData,

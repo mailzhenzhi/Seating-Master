@@ -11,24 +11,98 @@ const USERS_STORAGE_KEY = 'seating_master_data_users_json';
 
 const SESSION_STORAGE_KEY = 'seating_master_active_session';
 
-export async function initAndGetUsers(): Promise<UserAccount[]> {
-  try {
-    if (window.electronAPI) {
-      const diskData = await window.electronAPI.loadLocalData();
-      if (diskData && diskData.users && Array.isArray(diskData.users) && diskData.users.length > 0) {
-        localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(diskData.users, null, 2));
-        return diskData.users;
-      }
+function stripJsonBom(text: string): string {
+  return String(text || '').replace(/^\uFEFF/, '');
+}
+
+export function normalizeUserAccount(raw: any): UserAccount | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const username = typeof raw.username === 'string' ? raw.username.trim() : '';
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : username ? `usr_legacy_${username}` : '';
+  if (!id || !username) return null;
+  const role: UserRole =
+    raw.role === 'admin' || raw.role === 'teacher' || raw.role === 'user'
+      ? raw.role
+      : username.toLowerCase() === 'admin'
+      ? 'admin'
+      : 'user';
+  const now = new Date().toISOString();
+  return {
+    ...raw,
+    id,
+    username,
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : username,
+    role,
+    passwordSalt: typeof raw.passwordSalt === 'string' ? raw.passwordSalt : '',
+    passwordHash: typeof raw.passwordHash === 'string' ? raw.passwordHash : '',
+    mustChangePassword: Boolean(raw.mustChangePassword),
+    createdAt: typeof raw.createdAt === 'string' && raw.createdAt.trim() ? raw.createdAt : now,
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt.trim() ? raw.updatedAt : now,
+  };
+}
+
+export function mergeUsers(existing: UserAccount[], incoming: UserAccount[]): UserAccount[] {
+  const byKey = new Map<string, UserAccount>();
+  for (const u of existing) {
+    const normalized = normalizeUserAccount(u);
+    if (normalized) byKey.set(normalized.username.toLowerCase(), normalized);
+  }
+  for (const u of incoming) {
+    const normalized = normalizeUserAccount(u);
+    if (!normalized) continue;
+    const key = normalized.username.toLowerCase();
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, normalized);
+      continue;
     }
+    const prevTime = new Date(prev.updatedAt || 0).getTime();
+    const nextTime = new Date(normalized.updatedAt || 0).getTime();
+    if (Number.isNaN(prevTime) || nextTime >= prevTime) {
+      byKey.set(key, normalized);
+    }
+  }
+  return Array.from(byKey.values());
+}
+
+export async function initAndGetUsers(): Promise<UserAccount[]> {
+  let localUsers: UserAccount[] = [];
+  let diskUsers: UserAccount[] = [];
+
+  try {
     const raw = localStorage.getItem(USERS_STORAGE_KEY);
     if (raw) {
-      const parsed: UserAccount[] = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed;
+      const parsed = JSON.parse(stripJsonBom(raw));
+      if (Array.isArray(parsed)) {
+        localUsers = parsed
+          .map((u) => normalizeUserAccount(u))
+          .filter((u): u is UserAccount => u !== null);
       }
     }
   } catch (err) {
-    console.warn('讀取使用者資料庫失敗，將重新初始化管理員:', err);
+    console.warn('讀取本機快取使用者資料庫失敗:', err);
+  }
+
+  try {
+    if (window.electronAPI) {
+      const diskData = await window.electronAPI.loadLocalData();
+      if (diskData && Array.isArray(diskData.users)) {
+        diskUsers = diskData.users
+          .map((u) => normalizeUserAccount(u))
+          .filter((u): u is UserAccount => u !== null);
+      }
+    }
+  } catch (err) {
+    console.warn('讀取硬碟使用者資料庫失敗:', err);
+  }
+
+  const merged = mergeUsers(localUsers, diskUsers);
+  if (merged.length > 0) {
+    localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(merged, null, 2));
+    if (window.electronAPI && diskUsers.length === 0 && localUsers.length > 0) {
+      window.electronAPI.saveLocalData({ users: merged });
+    }
+    return merged;
   }
 
   const salt = generateSalt();
@@ -52,10 +126,10 @@ export async function initAndGetUsers(): Promise<UserAccount[]> {
   return initialList;
 }
 
-export function saveUsers(users: UserAccount[]): void {
+export function saveUsers(users: UserAccount[], skipElectronSync: boolean = false): void {
   try {
     localStorage.setItem(USERS_STORAGE_KEY, JSON.stringify(users, null, 2));
-    if (window.electronAPI) {
+    if (!skipElectronSync && window.electronAPI) {
       window.electronAPI.saveLocalData({ users });
     }
   } catch (err) {
@@ -67,7 +141,12 @@ export function getAllUsersSync(): UserAccount[] {
   try {
     const raw = localStorage.getItem(USERS_STORAGE_KEY);
     if (raw) {
-      return JSON.parse(raw);
+      const parsed = JSON.parse(stripJsonBom(raw));
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((u) => normalizeUserAccount(u))
+          .filter((u): u is UserAccount => u !== null);
+      }
     }
   } catch (err) {
     console.error('讀取使用者失敗:', err);

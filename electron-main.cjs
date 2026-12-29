@@ -69,7 +69,123 @@ function getClassFolderName(cls) {
   return `${year}_${grade}_${name}`;
 }
 
-// IPC 處理常式：資料存取於「班級座位編排系統-資料」
+function stripBom(text) {
+  return String(text || '').replace(/^\uFEFF/, '');
+}
+
+function readJsonFileSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return JSON.parse(stripBom(raw));
+  } catch (err) {
+    console.warn('讀取 JSON 檔案失敗:', filePath, err.message);
+    return null;
+  }
+}
+
+function writeFileAtomicSync(targetPath, content) {
+  const dir = path.dirname(targetPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  try {
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.writeFileSync(targetPath, content, 'utf8');
+    } finally {
+      if (fs.existsSync(tmpPath)) {
+        try { fs.unlinkSync(tmpPath); } catch (e) {}
+      }
+    }
+  }
+}
+
+function archiveLegacyFile(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return;
+    const backupDir = path.join(dataDir, '.legacy_backup');
+    if (!fs.existsSync(backupDir)) {
+      fs.mkdirSync(backupDir, { recursive: true });
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const dest = path.join(backupDir, `${stamp}_${path.basename(filePath)}`);
+    fs.renameSync(filePath, dest);
+  } catch (err) {
+    console.warn('備份舊版檔案失敗:', filePath, err.message);
+  }
+}
+
+const RESERVED_DIRS = new Set(['classes', 'history', '系統操作紀錄', '.app_data', '.legacy_backup']);
+
+function flattenHistoryPayload(rawHistory) {
+  const list = [];
+  if (!rawHistory) return list;
+  if (Array.isArray(rawHistory)) {
+    for (const item of rawHistory) {
+      if (item && typeof item === 'object') list.push(item);
+    }
+    return list;
+  }
+  if (typeof rawHistory === 'object') {
+    for (const [classId, items] of Object.entries(rawHistory)) {
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (item && typeof item === 'object') {
+          list.push(item.classId ? item : { ...item, classId });
+        }
+      }
+    }
+  }
+  return list;
+}
+
+function mergeClassRecord(existing, incoming) {
+  if (!existing) return incoming;
+  if (!incoming) return existing;
+  const existingTime = new Date(existing.updatedAt || 0).getTime();
+  const incomingTime = new Date(incoming.updatedAt || 0).getTime();
+  const preferIncoming = Number.isNaN(existingTime) || incomingTime >= existingTime;
+  const primary = preferIncoming ? incoming : existing;
+  const fallback = preferIncoming ? existing : incoming;
+  return {
+    ...fallback,
+    ...primary,
+    students: Array.isArray(primary.students) && primary.students.length > 0 ? primary.students : (Array.isArray(fallback.students) ? fallback.students : []),
+    cadres: Array.isArray(primary.cadres) && primary.cadres.length > 0 ? primary.cadres : (Array.isArray(fallback.cadres) ? fallback.cadres : []),
+    avoidanceRules: Array.isArray(primary.avoidanceRules) && primary.avoidanceRules.length > 0 ? primary.avoidanceRules : (Array.isArray(fallback.avoidanceRules) ? fallback.avoidanceRules : []),
+    rowPreferences: Array.isArray(primary.rowPreferences) && primary.rowPreferences.length > 0 ? primary.rowPreferences : (Array.isArray(fallback.rowPreferences) ? fallback.rowPreferences : []),
+    excludedRowsByStudent:
+      primary.excludedRowsByStudent && Object.keys(primary.excludedRowsByStudent).length > 0
+        ? primary.excludedRowsByStudent
+        : (fallback.excludedRowsByStudent || {}),
+    preAssignmentPresets:
+      Array.isArray(primary.preAssignmentPresets) && primary.preAssignmentPresets.length > 0
+        ? primary.preAssignmentPresets
+        : (Array.isArray(fallback.preAssignmentPresets) ? fallback.preAssignmentPresets : []),
+  };
+}
+
+function registerClass(map, cls) {
+  if (!cls || typeof cls !== 'object' || Array.isArray(cls)) return;
+  const id = cls.id || `class_legacy_${sanitizeFolderName(cls.academicYear || '114-1')}_${sanitizeFolderName(cls.grade || '一年級')}_${sanitizeFolderName(cls.name || '未命名班級')}`;
+  const normalized = { ...cls, id };
+  map.set(id, mergeClassRecord(map.get(id), normalized));
+}
+
+function registerHistoryItem(map, item, fallbackClassId) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+  const classId = item.classId || fallbackClassId || (item.classSnapshot && item.classSnapshot.id) || '';
+  const createdAt = item.createdAt || new Date().toISOString();
+  const id = item.id || `history_legacy_${classId}_${createdAt}`;
+  if (!map.has(id)) {
+    map.set(id, { ...item, id, classId, createdAt });
+  }
+}
+
 ipcMain.handle('get-data-dir', () => dataDir);
 
 ipcMain.handle('open-data-folder', async () => {
@@ -82,108 +198,123 @@ ipcMain.handle('open-data-folder', async () => {
 
 ipcMain.handle('load-local-data', () => {
   try {
-    const configFile = path.join(dataDir, 'config.json');
-    let config = null;
-    if (fs.existsSync(configFile)) {
-      config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    const config = readJsonFileSafe(path.join(dataDir, 'config.json'));
+    const classMap = new Map();
+    const historyMap = new Map();
+
+    const rootClassesParsed = readJsonFileSafe(path.join(dataDir, 'classes.json'));
+    if (Array.isArray(rootClassesParsed)) {
+      for (const c of rootClassesParsed) registerClass(classMap, c);
+    } else if (rootClassesParsed && Array.isArray(rootClassesParsed.classes)) {
+      for (const c of rootClassesParsed.classes) registerClass(classMap, c);
     }
 
-    let classes = [];
-    const history = [];
+    const legacyClassesDir = path.join(dataDir, 'classes');
+    if (fs.existsSync(legacyClassesDir)) {
+      try {
+        const files = fs.readdirSync(legacyClassesDir);
+        for (const f of files) {
+          if (!f.endsWith('.json')) continue;
+          const parsed = readJsonFileSafe(path.join(legacyClassesDir, f));
+          if (parsed) registerClass(classMap, parsed);
+        }
+      } catch (err) {
+        console.warn('讀取舊版 classes/ 資料夾失敗:', err.message);
+      }
+    }
 
-    // 優先讀取第二層結構資料夾：[學年]_[班級]_[班級名稱]/
+    const rootHistoryParsed = readJsonFileSafe(path.join(dataDir, 'history.json'));
+    if (Array.isArray(rootHistoryParsed)) {
+      for (const h of rootHistoryParsed) registerHistoryItem(historyMap, h);
+    } else if (rootHistoryParsed && typeof rootHistoryParsed === 'object') {
+      for (const [cid, list] of Object.entries(rootHistoryParsed)) {
+        if (!Array.isArray(list)) continue;
+        for (const h of list) registerHistoryItem(historyMap, h, cid);
+      }
+    }
+
+    const legacyHistoryDir = path.join(dataDir, 'history');
+    if (fs.existsSync(legacyHistoryDir)) {
+      try {
+        const files = fs.readdirSync(legacyHistoryDir);
+        for (const f of files) {
+          if (!f.endsWith('.json')) continue;
+          const fallbackClassId = f.replace(/\.json$/i, '');
+          const parsed = readJsonFileSafe(path.join(legacyHistoryDir, f));
+          if (Array.isArray(parsed)) {
+            for (const h of parsed) registerHistoryItem(historyMap, h, fallbackClassId);
+          }
+        }
+      } catch (err) {
+        console.warn('讀取舊版 history/ 資料夾失敗:', err.message);
+      }
+    }
+
     if (fs.existsSync(dataDir)) {
       const entries = fs.readdirSync(dataDir, { withFileTypes: true });
       for (const entry of entries) {
-        if (
-          entry.isDirectory() &&
-          entry.name !== 'classes' &&
-          entry.name !== 'history' &&
-          entry.name !== '系統操作紀錄' &&
-          entry.name !== '.app_data'
-        ) {
-          const classDir = path.join(dataDir, entry.name);
-          const classFile = path.join(classDir, 'class.json');
-          if (fs.existsSync(classFile)) {
-            try {
-              const classMeta = JSON.parse(fs.readFileSync(classFile, 'utf8'));
-              const studentsFile = path.join(classDir, 'students.json');
-              const cadresFile = path.join(classDir, 'cadres.json');
-              const rulesFile = path.join(classDir, 'rules.json');
-              const historyFile = path.join(classDir, 'history.json');
+        if (!entry.isDirectory() || RESERVED_DIRS.has(entry.name)) continue;
+        const classDir = path.join(dataDir, entry.name);
+        const classFile = path.join(classDir, 'class.json');
+        if (!fs.existsSync(classFile)) continue;
 
-              const students = fs.existsSync(studentsFile)
-                ? JSON.parse(fs.readFileSync(studentsFile, 'utf8'))
-                : [];
-              const cadres = fs.existsSync(cadresFile)
-                ? JSON.parse(fs.readFileSync(cadresFile, 'utf8'))
-                : [];
-              const avoidanceRules = fs.existsSync(rulesFile)
-                ? JSON.parse(fs.readFileSync(rulesFile, 'utf8'))
-                : [];
+        const classMeta = readJsonFileSafe(classFile);
+        if (!classMeta || typeof classMeta !== 'object') continue;
 
-              if (fs.existsSync(historyFile)) {
-                try {
-                  const hList = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
-                  if (Array.isArray(hList)) {
-                    history.push(...hList);
-                  }
-                } catch (e) {}
-              }
+        const studentsFile = readJsonFileSafe(path.join(classDir, 'students.json'));
+        const cadresFile = readJsonFileSafe(path.join(classDir, 'cadres.json'));
+        const rulesFile = readJsonFileSafe(path.join(classDir, 'rules.json'));
+        const rowPrefsFile = readJsonFileSafe(path.join(classDir, 'rowPreferences.json'));
+        const excludedRowsFile = readJsonFileSafe(path.join(classDir, 'excludedRows.json'));
+        const preAssignmentsFile = readJsonFileSafe(path.join(classDir, 'preAssignments.json'));
+        const historyFile = readJsonFileSafe(path.join(classDir, 'history.json'));
 
-              classes.push({
-                ...classMeta,
-                students,
-                cadres,
-                avoidanceRules,
-              });
-            } catch (err) {
-              console.error('讀取班級目錄失敗:', entry.name, err);
-            }
-          }
+        const students = Array.isArray(studentsFile) && studentsFile.length > 0
+          ? studentsFile
+          : (Array.isArray(classMeta.students) ? classMeta.students : []);
+        const cadres = Array.isArray(cadresFile) && cadresFile.length > 0
+          ? cadresFile
+          : (Array.isArray(classMeta.cadres) ? classMeta.cadres : []);
+        const avoidanceRules = Array.isArray(rulesFile) && rulesFile.length > 0
+          ? rulesFile
+          : (Array.isArray(classMeta.avoidanceRules) ? classMeta.avoidanceRules : []);
+        const rowPreferences = Array.isArray(rowPrefsFile) && rowPrefsFile.length > 0
+          ? rowPrefsFile
+          : (Array.isArray(classMeta.rowPreferences) ? classMeta.rowPreferences : []);
+        const excludedRowsByStudent =
+          excludedRowsFile && typeof excludedRowsFile === 'object' && !Array.isArray(excludedRowsFile) && Object.keys(excludedRowsFile).length > 0
+            ? excludedRowsFile
+            : (classMeta.excludedRowsByStudent || {});
+        const preAssignmentPresets = Array.isArray(preAssignmentsFile) && preAssignmentsFile.length > 0
+          ? preAssignmentsFile
+          : (Array.isArray(classMeta.preAssignmentPresets) ? classMeta.preAssignmentPresets : []);
+
+        if (Array.isArray(historyFile)) {
+          for (const h of historyFile) registerHistoryItem(historyMap, h, classMeta.id);
         }
+
+        registerClass(classMap, {
+          ...classMeta,
+          students,
+          cadres,
+          avoidanceRules,
+          rowPreferences,
+          excludedRowsByStudent,
+          preAssignmentPresets,
+        });
       }
     }
 
-    // 若第二層資料夾尚未建立，相容讀取舊版 classes.json
-    if (classes.length === 0) {
-      const classesFile = path.join(dataDir, 'classes.json');
-      if (fs.existsSync(classesFile)) {
-        try {
-          const oldClasses = JSON.parse(fs.readFileSync(classesFile, 'utf8'));
-          if (Array.isArray(oldClasses)) {
-            classes = oldClasses;
-          }
-        } catch (e) {}
-      }
-    }
+    const parsedUsers = readJsonFileSafe(path.join(dataDir, 'users.json'));
+    const users = Array.isArray(parsedUsers) ? parsedUsers : null;
 
-    // 若各班資料夾內無歷史紀錄，相容讀取全域 history.json
-    if (history.length === 0) {
-      const historyFile = path.join(dataDir, 'history.json');
-      if (fs.existsSync(historyFile)) {
-        try {
-          const oldHist = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
-          if (Array.isArray(oldHist)) {
-            history.push(...oldHist);
-          }
-        } catch (e) {}
-      }
-    }
-
-    // 讀取班級座位編排系統-資料層中的 users.json (使用者帳號與加鹽雜湊密碼)
-    const usersFile = path.join(dataDir, 'users.json');
-    let users = null;
-    if (fs.existsSync(usersFile)) {
-      try {
-        const parsedUsers = JSON.parse(fs.readFileSync(usersFile, 'utf8'));
-        if (Array.isArray(parsedUsers)) {
-          users = parsedUsers;
-        }
-      } catch (e) {}
-    }
-
-    return { success: true, classes, config, history, users };
+    return {
+      success: true,
+      classes: Array.from(classMap.values()),
+      config,
+      history: Array.from(historyMap.values()),
+      users,
+    };
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -195,121 +326,114 @@ ipcMain.handle('save-local-data', (event, payload) => {
       fs.mkdirSync(dataDir, { recursive: true });
     }
 
-    // 1. 清理根目錄下舊的 classes.json 與 history.json（確保「班級座位編排系統-資料」根目錄只有乾淨的各班資料夾）
-    const rootClassesFile = path.join(dataDir, 'classes.json');
-    if (fs.existsSync(rootClassesFile)) {
-      try { fs.unlinkSync(rootClassesFile); } catch (e) {}
-    }
-    const rootHistoryFile = path.join(dataDir, 'history.json');
-    if (fs.existsSync(rootHistoryFile)) {
-      try { fs.unlinkSync(rootHistoryFile); } catch (e) {}
-    }
+    const hasHistoryPayload = payload && payload.history !== undefined;
+    const flatHistory = hasHistoryPayload ? flattenHistoryPayload(payload.history) : null;
 
-    if (payload.classes !== undefined && Array.isArray(payload.classes)) {
-      const currentClassIds = new Set(payload.classes.map((c) => c.id));
-      const currentFolderNames = new Set(payload.classes.map((c) => getClassFolderName(c)));
+    if (payload && payload.classes !== undefined && Array.isArray(payload.classes)) {
+      const validClasses = payload.classes.filter((c) => c && typeof c === 'object' && c.id);
 
-      // 2. 徹底清理已被刪除或因更名/變更學年年級而廢棄的舊班級資料夾
-      if (fs.existsSync(dataDir)) {
+      if (validClasses.length > 0) {
+        const expectedFolderById = new Map();
+        for (const cls of validClasses) {
+          expectedFolderById.set(cls.id, getClassFolderName(cls));
+        }
+
         const entries = fs.readdirSync(dataDir, { withFileTypes: true });
         for (const entry of entries) {
-          if (
-            entry.isDirectory() &&
-            entry.name !== 'classes' &&
-            entry.name !== 'history' &&
-            entry.name !== '.app_data'
-          ) {
-            const classDir = path.join(dataDir, entry.name);
-            const classFile = path.join(classDir, 'class.json');
-            let shouldDelete = false;
+          if (!entry.isDirectory() || RESERVED_DIRS.has(entry.name)) continue;
+          const classDir = path.join(dataDir, entry.name);
+          const classFile = path.join(classDir, 'class.json');
+          if (!fs.existsSync(classFile)) continue;
 
-            if (fs.existsSync(classFile)) {
-              try {
-                const meta = JSON.parse(fs.readFileSync(classFile, 'utf8'));
-                if (meta.id) {
-                  if (!currentClassIds.has(meta.id)) {
-                    shouldDelete = true;
-                  } else {
-                    // 若此 id 存在，但目前的預期資料夾名稱與現有資料夾不符 (例如修改了班級名稱、學年、年級)，將舊資料夾清除
-                    const targetCls = payload.classes.find((c) => c.id === meta.id);
-                    if (targetCls && getClassFolderName(targetCls) !== entry.name) {
-                      shouldDelete = true;
-                    }
-                  }
-                } else if (!currentFolderNames.has(entry.name)) {
-                  shouldDelete = true;
-                }
-              } catch (e) {
-                if (!currentFolderNames.has(entry.name)) {
-                  shouldDelete = true;
-                }
-              }
-            } else if (!currentFolderNames.has(entry.name)) {
-              shouldDelete = true;
-            }
+          const meta = readJsonFileSafe(classFile);
+          if (!meta || !meta.id) continue;
 
-            if (shouldDelete) {
-              try {
-                fs.rmSync(classDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
-              } catch (err) {
-                console.error('刪除舊班級資料夾失敗:', entry.name, err);
-              }
+          const targetFolder = expectedFolderById.get(meta.id);
+          if (targetFolder && targetFolder !== entry.name) {
+            try {
+              fs.rmSync(classDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+            } catch (err) {
+              console.error('刪除更名後的舊班級資料夾失敗:', entry.name, err);
             }
           }
         }
-      }
 
-      // 3. 第二層資料夾依【學年_班級_班級名稱】建立，內層檔案均以標準英文命名
-      for (const cls of payload.classes) {
-        if (!cls || !cls.id) continue;
-        const folderName = getClassFolderName(cls);
-        const classFolder = path.join(dataDir, folderName);
-        if (!fs.existsSync(classFolder)) {
-          fs.mkdirSync(classFolder, { recursive: true });
+        for (const cls of validClasses) {
+          const folderName = expectedFolderById.get(cls.id);
+          const classFolder = path.join(dataDir, folderName);
+          if (!fs.existsSync(classFolder)) {
+            fs.mkdirSync(classFolder, { recursive: true });
+          }
+
+          const {
+            students: rawStudents,
+            cadres: rawCadres,
+            avoidanceRules: rawRules,
+            ...restMeta
+          } = cls;
+
+          const classMeta = {
+            ...restMeta,
+            id: cls.id,
+            ownerId: cls.ownerId,
+            coManagerIds: cls.coManagerIds,
+            notificationTime: cls.notificationTime,
+            name: cls.name,
+            academicYear: cls.academicYear,
+            grade: cls.grade,
+            rows: cls.rows,
+            cols: cls.cols,
+            seats: cls.seats,
+            rowPreferences: cls.rowPreferences || [],
+            excludedRowsByStudent: cls.excludedRowsByStudent || {},
+            preAssignmentPresets: cls.preAssignmentPresets || [],
+            updatedAt: cls.updatedAt || new Date().toISOString(),
+          };
+          writeFileAtomicSync(path.join(classFolder, 'class.json'), JSON.stringify(classMeta, null, 2));
+          writeFileAtomicSync(path.join(classFolder, 'students.json'), JSON.stringify(rawStudents || [], null, 2));
+          writeFileAtomicSync(path.join(classFolder, 'cadres.json'), JSON.stringify(rawCadres || [], null, 2));
+          writeFileAtomicSync(path.join(classFolder, 'rules.json'), JSON.stringify(rawRules || [], null, 2));
+          writeFileAtomicSync(path.join(classFolder, 'rowPreferences.json'), JSON.stringify(cls.rowPreferences || [], null, 2));
+          writeFileAtomicSync(path.join(classFolder, 'excludedRows.json'), JSON.stringify(cls.excludedRowsByStudent || {}, null, 2));
+          writeFileAtomicSync(path.join(classFolder, 'preAssignments.json'), JSON.stringify(cls.preAssignmentPresets || [], null, 2));
+
+          if (flatHistory !== null) {
+            const classHist = flatHistory.filter((h) => h.classId === cls.id);
+            writeFileAtomicSync(path.join(classFolder, 'history.json'), JSON.stringify(classHist, null, 2));
+          }
         }
 
-        // 3-1. class.json (班級網格與基本設定)
-        const classMeta = {
-          id: cls.id,
-          ownerId: cls.ownerId,
-          name: cls.name,
-          academicYear: cls.academicYear,
-          grade: cls.grade,
-          rows: cls.rows,
-          cols: cls.cols,
-          seats: cls.seats,
-          updatedAt: cls.updatedAt || new Date().toISOString(),
-        };
-        fs.writeFileSync(path.join(classFolder, 'class.json'), JSON.stringify(classMeta, null, 2), 'utf8');
-
-        // 3-2. students.json (學生名冊)
-        fs.writeFileSync(path.join(classFolder, 'students.json'), JSON.stringify(cls.students || [], null, 2), 'utf8');
-
-        // 3-3. cadres.json (幹部配置)
-        fs.writeFileSync(path.join(classFolder, 'cadres.json'), JSON.stringify(cls.cadres || [], null, 2), 'utf8');
-
-        // 3-4. rules.json (排座與避讓規則)
-        fs.writeFileSync(path.join(classFolder, 'rules.json'), JSON.stringify(cls.avoidanceRules || [], null, 2), 'utf8');
-
-        // 3-5. history.json (班級歷史快照)
-        if (payload.history && Array.isArray(payload.history)) {
-          const classHist = payload.history.filter((h) => h.classId === cls.id);
-          fs.writeFileSync(path.join(classFolder, 'history.json'), JSON.stringify(classHist, null, 2), 'utf8');
+        const rootClassesFile = path.join(dataDir, 'classes.json');
+        if (fs.existsSync(rootClassesFile)) {
+          archiveLegacyFile(rootClassesFile);
         }
       }
     }
 
-    if (payload.config !== undefined) {
-      fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify(payload.config, null, 2), 'utf8');
+    if (flatHistory !== null) {
+      writeFileAtomicSync(path.join(dataDir, 'history.json'), JSON.stringify(flatHistory, null, 2));
+
+      if (fs.existsSync(dataDir)) {
+        const entries = fs.readdirSync(dataDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory() || RESERVED_DIRS.has(entry.name)) continue;
+          const classDir = path.join(dataDir, entry.name);
+          const classFile = path.join(classDir, 'class.json');
+          if (!fs.existsSync(classFile)) continue;
+          const meta = readJsonFileSafe(classFile);
+          if (!meta || !meta.id) continue;
+          const classHist = flatHistory.filter((h) => h.classId === meta.id);
+          writeFileAtomicSync(path.join(classDir, 'history.json'), JSON.stringify(classHist, null, 2));
+        }
+      }
     }
 
-    if (payload.history !== undefined) {
-      fs.writeFileSync(path.join(dataDir, 'history.json'), JSON.stringify(payload.history, null, 2), 'utf8');
+    if (payload && payload.config !== undefined) {
+      writeFileAtomicSync(path.join(dataDir, 'config.json'), JSON.stringify(payload.config, null, 2));
     }
 
-    // 儲存使用者帳號與加鹽雜湊密碼至「班級座位編排系統-資料」層的 users.json
-    if (payload.users !== undefined && Array.isArray(payload.users)) {
-      fs.writeFileSync(path.join(dataDir, 'users.json'), JSON.stringify(payload.users, null, 2), 'utf8');
+    if (payload && payload.users !== undefined && Array.isArray(payload.users)) {
+      writeFileAtomicSync(path.join(dataDir, 'users.json'), JSON.stringify(payload.users, null, 2));
     }
 
     return { success: true, dataDir };
@@ -318,7 +442,6 @@ ipcMain.handle('save-local-data', (event, payload) => {
   }
 });
 
-// IPC 處理常式：徹底刪除指定班級之實體磁碟資料夾與相關檔案
 ipcMain.handle('delete-class', (event, arg) => {
   try {
     const classId = typeof arg === 'string' ? arg : arg?.classId;
@@ -328,60 +451,51 @@ ipcMain.handle('delete-class', (event, arg) => {
 
     const entries = fs.readdirSync(dataDir, { withFileTypes: true });
     for (const entry of entries) {
-      if (
-        entry.isDirectory() &&
-        entry.name !== 'classes' &&
-        entry.name !== 'history' &&
-        entry.name !== '系統操作紀錄' &&
-        entry.name !== '.app_data'
-      ) {
-        const classDir = path.join(dataDir, entry.name);
-        const classFile = path.join(classDir, 'class.json');
-        let isTarget = false;
+      if (!entry.isDirectory() || RESERVED_DIRS.has(entry.name)) continue;
+      const classDir = path.join(dataDir, entry.name);
+      const classFile = path.join(classDir, 'class.json');
+      let isTarget = false;
 
-        if (folderName && entry.name === folderName) {
+      if (folderName && entry.name === folderName && fs.existsSync(classFile)) {
+        const meta = readJsonFileSafe(classFile);
+        if (!classId || !meta || !meta.id || meta.id === classId) {
           isTarget = true;
-        } else if (fs.existsSync(classFile)) {
-          try {
-            const meta = JSON.parse(fs.readFileSync(classFile, 'utf8'));
-            if (meta.id === classId) {
-              isTarget = true;
-            }
-          } catch (e) {}
         }
+      } else if (fs.existsSync(classFile)) {
+        const meta = readJsonFileSafe(classFile);
+        if (meta && meta.id === classId) {
+          isTarget = true;
+        }
+      }
 
-        if (isTarget) {
-          try {
-            fs.rmSync(classDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
-          } catch (err) {
-            console.error('刪除指定班級資料夾失敗:', entry.name, err);
-          }
+      if (isTarget) {
+        try {
+          fs.rmSync(classDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+        } catch (err) {
+          console.error('刪除指定班級資料夾失敗:', entry.name, err);
         }
       }
     }
 
-    // 更新 classes.json
     const classesFile = path.join(dataDir, 'classes.json');
     if (fs.existsSync(classesFile)) {
-      try {
-        const list = JSON.parse(fs.readFileSync(classesFile, 'utf8'));
-        if (Array.isArray(list)) {
-          const filtered = list.filter((c) => c.id !== classId);
-          fs.writeFileSync(classesFile, JSON.stringify(filtered, null, 2), 'utf8');
-        }
-      } catch (e) {}
+      const list = readJsonFileSafe(classesFile);
+      if (Array.isArray(list)) {
+        const filtered = list.filter((c) => c && c.id !== classId);
+        writeFileAtomicSync(classesFile, JSON.stringify(filtered, null, 2));
+      }
     }
 
-    // 更新 history.json
     const historyFile = path.join(dataDir, 'history.json');
     if (fs.existsSync(historyFile)) {
-      try {
-        const history = JSON.parse(fs.readFileSync(historyFile, 'utf8'));
-        if (Array.isArray(history)) {
-          const filtered = history.filter((h) => h.classId !== classId);
-          fs.writeFileSync(historyFile, JSON.stringify(filtered, null, 2), 'utf8');
-        }
-      } catch (e) {}
+      const history = readJsonFileSafe(historyFile);
+      if (Array.isArray(history)) {
+        const filtered = history.filter((h) => h && h.classId !== classId);
+        writeFileAtomicSync(historyFile, JSON.stringify(filtered, null, 2));
+      } else if (history && typeof history === 'object') {
+        delete history[classId];
+        writeFileAtomicSync(historyFile, JSON.stringify(history, null, 2));
+      }
     }
 
     return { success: true };

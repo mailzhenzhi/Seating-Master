@@ -39,16 +39,21 @@ import {
   SeatingHistoryRecord,
 } from './types/seating';
 import {
+  DEFAULT_CONFIG,
   loadAllClasses,
   saveClass,
   saveAllClasses,
   deleteClass,
   loadAppConfig,
+  saveAppConfig,
   loadClassHistory,
   saveHistoryRecord,
   saveClassDraft,
   loadClassDraft,
   clearClassDraft,
+  mergeClassesById,
+  mergeHistoryFromDisk,
+  collectAllHistory,
 } from './services/storage';
 import { AlertCircle, CheckCircle2, X } from 'lucide-react';
 
@@ -94,35 +99,41 @@ export default function App() {
   const [transferringClass, setTransferringClass] = useState<ClassData | null>(null);
 
   useEffect(() => {
-    initAndGetUsers();
-  }, []);
-
-  useEffect(() => {
     async function initializeSystem() {
+      await initAndGetUsers();
+
+      const localClasses = loadAllClasses();
+      let mergedClasses = localClasses;
+      let loadedConfig = loadAppConfig();
 
       if (window.electronAPI) {
         try {
           const localDisk = await window.electronAPI.loadLocalData();
           if (localDisk && localDisk.success) {
-
-            const diskClasses = localDisk.classes || [];
-            setClasses(diskClasses);
-            saveAllClasses(diskClasses);
-          } else {
-            setClasses([]);
-            saveAllClasses([]);
+            if (localDisk.config && typeof localDisk.config === 'object') {
+              loadedConfig = { ...DEFAULT_CONFIG, ...loadedConfig, ...localDisk.config };
+              saveAppConfig(loadedConfig, true);
+            }
+            if (localDisk.history) {
+              mergeHistoryFromDisk(localDisk.history);
+            }
+            const diskClasses = Array.isArray(localDisk.classes) ? localDisk.classes : [];
+            mergedClasses = mergeClassesById(localClasses, diskClasses);
+            if (mergedClasses.length > 0) {
+              saveAllClasses(mergedClasses, true);
+              window.electronAPI.saveLocalData({
+                classes: mergedClasses,
+                config: loadedConfig,
+                history: collectAllHistory(),
+              });
+            }
           }
         } catch (err) {
-          console.warn('讀取本機資料夾失敗:', err);
-          setClasses([]);
-          saveAllClasses([]);
+          console.warn('讀取本機資料夾失敗，保留目前快取資料:', err);
         }
-      } else {
-        const initialClasses = loadAllClasses();
-        setClasses(initialClasses);
       }
 
-      const loadedConfig = loadAppConfig();
+      setClasses(mergedClasses);
       setConfig(loadedConfig);
       setViewPerspective(loadedConfig.defaultView || 'teacher');
       setShowGenderColors(loadedConfig.showGenderColors !== false);
@@ -154,10 +165,16 @@ export default function App() {
   const handleSelectClass = (classId: string) => {
     const targetClass = classes.find((c) => c.id === classId);
     if (targetClass) {
-
       const draftSeats = loadClassDraft(classId);
-      if (draftSeats && Array.isArray(draftSeats) && draftSeats.length === targetClass.rows) {
-        targetClass.seats = draftSeats;
+      if (
+        draftSeats &&
+        Array.isArray(draftSeats) &&
+        draftSeats.length === targetClass.rows &&
+        draftSeats.every((row) => Array.isArray(row) && row.length === targetClass.cols)
+      ) {
+        setClasses((prev) =>
+          prev.map((c) => (c.id === classId ? { ...c, seats: draftSeats } : c))
+        );
       }
     }
     setCurrentClassId(classId);
@@ -246,15 +263,6 @@ export default function App() {
       setViewMode('class_select');
     }
 
-    if (window.electronAPI) {
-      try {
-        await window.electronAPI.deleteClass(classId, folderName);
-        await window.electronAPI.saveLocalData({ classes: updated });
-      } catch (err) {
-        console.error('刪除實體班級資料夾失敗:', err);
-      }
-    }
-
     recordAuditLog({
       category: 'class',
       action: '刪除班級',
@@ -272,20 +280,32 @@ export default function App() {
   ) => {
     const ownedRestoredClasses = restoredClasses.map((c) => ({
       ...c,
-      ownerId: currentUser?.id || c.ownerId,
+      ownerId:
+        currentUser?.role === 'admin' && c.ownerId
+          ? c.ownerId
+          : currentUser?.id || c.ownerId,
     }));
 
-    const restoredIds = new Set(ownedRestoredClasses.map((c) => c.id));
-    const merged = [...classes.filter((c) => !restoredIds.has(c.id)), ...ownedRestoredClasses];
+    for (const c of ownedRestoredClasses) {
+      clearClassDraft(c.id);
+    }
+
+    const merged = mergeClassesById(classes, ownedRestoredClasses);
 
     setClasses(merged);
     saveAllClasses(merged);
+
+    const latestConfig = loadAppConfig();
+    setConfig(latestConfig);
+    setViewPerspective(latestConfig.defaultView || 'teacher');
+    setShowGenderColors(latestConfig.showGenderColors !== false);
 
     if (restoredLicense) {
       setLicense(restoredLicense);
     }
     if (ownedRestoredClasses.length > 0) {
       setCurrentClassId(ownedRestoredClasses[0].id);
+      setHistorySnapshots(loadClassHistory(ownedRestoredClasses[0].id));
       setViewMode('class_select');
     }
 
@@ -388,10 +408,6 @@ export default function App() {
 
   const handleSaveToDisk = (updatedClass: ClassData) => {
     saveClass(updatedClass);
-    if (window.electronAPI) {
-      const updatedClasses = classes.map((c) => (c.id === updatedClass.id ? updatedClass : c));
-      window.electronAPI.saveLocalData({ classes: updatedClasses });
-    }
   };
 
   const handleBackToClassSelection = () => {
@@ -443,6 +459,7 @@ export default function App() {
     };
     setClasses((prev) => prev.map((c) => (c.id === currentClass.id ? updated : c)));
     handleSaveToDisk(updated);
+    saveClassDraft(currentClass.id, previousSeats);
   };
 
   const handleRedo = () => {
@@ -457,6 +474,7 @@ export default function App() {
     };
     setClasses((prev) => prev.map((c) => (c.id === currentClass.id ? updated : c)));
     handleSaveToDisk(updated);
+    saveClassDraft(currentClass.id, nextSeats);
   };
 
   const handleClearSeats = () => {
@@ -796,6 +814,7 @@ export default function App() {
           historySnapshots={historySnapshots}
           onRestoreSnapshot={(snapshot) => {
             const restored = { ...snapshot.classSnapshot };
+            clearClassDraft(restored.id);
             setClasses((prev) =>
               prev.map((c) => (c.id === restored.id ? restored : c))
             );

@@ -10,14 +10,14 @@ import {
   Loader2,
   Clock,
 } from 'lucide-react';
-import { restoreFromZip } from '../services/backupZip';
-import { ClassData } from '../types/seating';
+import { restoreFromZip, restoreFromJsonText } from '../services/backupZip';
+import { ClassData, LicenseRecord } from '../types/seating';
 
 interface StartupGatewayModalProps {
   isOpen: boolean;
   onClose: () => void;
   existingClassesCount: number;
-  onRestoreSuccess: (classes: ClassData[]) => void;
+  onRestoreSuccess: (classes: ClassData[], restoredLicense?: LicenseRecord | null) => void;
   onStartFresh: () => void;
   onContinueExisting: () => void;
 }
@@ -49,37 +49,41 @@ export const StartupGatewayModal: React.FC<StartupGatewayModalProps> = ({
     setRestoreStatus(null);
 
     try {
-      if (file.name.endsWith('.zip')) {
+      if (file.name.toLowerCase().endsWith('.zip')) {
         const result = await restoreFromZip(file);
-        if (result.classes.length > 0) {
+        if (result.success && result.classes.length > 0) {
           setRestoreStatus({
             type: 'success',
             message: `成功還原 ${result.classes.length} 間班級之所有排位資料！`,
           });
           setTimeout(() => {
-            onRestoreSuccess(result.classes);
+            onRestoreSuccess(result.classes, result.license);
             onClose();
-          }, 1000);
+          }, 800);
         } else {
           setRestoreStatus({
             type: 'error',
-            message: '壓縮檔內未解析到有效的班級資料。',
+            message: result.message || '壓縮檔內未解析到有效的班級資料。',
           });
         }
-      } else if (file.name.endsWith('.json')) {
+      } else if (file.name.toLowerCase().endsWith('.json')) {
         const text = await file.text();
-        const parsed = JSON.parse(text);
-        const importedClasses: ClassData[] = Array.isArray(parsed)
-          ? parsed
-          : [parsed];
-        setRestoreStatus({
-          type: 'success',
-          message: `成功自 JSON 還原 ${importedClasses.length} 間班級資料！`,
-        });
-        setTimeout(() => {
-          onRestoreSuccess(importedClasses);
-          onClose();
-        }, 1000);
+        const result = restoreFromJsonText(text);
+        if (result.success && result.restoredClasses.length > 0) {
+          setRestoreStatus({
+            type: 'success',
+            message: `成功自 JSON 還原 ${result.restoredClasses.length} 間班級資料！`,
+          });
+          setTimeout(() => {
+            onRestoreSuccess(result.restoredClasses, result.restoredLicense);
+            onClose();
+          }, 800);
+        } else {
+          setRestoreStatus({
+            type: 'error',
+            message: result.message || 'JSON 檔案內未解析到有效的班級資料。',
+          });
+        }
       } else {
         setRestoreStatus({
           type: 'error',
@@ -93,6 +97,7 @@ export const StartupGatewayModal: React.FC<StartupGatewayModalProps> = ({
       });
     } finally {
       setIsProcessing(false);
+      e.target.value = '';
     }
   };
 
