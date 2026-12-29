@@ -1,0 +1,6 @@
+{
+  "name": "班級座位編排系統",
+  "description": "專業級班級座位編排桌面軟體，支援隨身碟便攜架構、直覺手動拖曳排座、動態幹部連動及標楷體 A4 直向 PDF 匯出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
